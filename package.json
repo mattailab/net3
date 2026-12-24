@@ -1,0 +1,11 @@
+{
+  "name": "netflix-tv-browse",
+  "appName": "Netflix Browse",
+  "version": "2.1.0",
+  "description": "Browse Netflix with a left-hand menu and portrait cards. Titles open in the Netflix app.",
+  "packageType": "mods",
+  "websiteURL": "https://www.netflix.com/browse",
+  "main": "netflix-tv.js",
+  "serviceFile": "service.js",
+  "keys": ["MediaPlayPause", "ColorF1Green", "ColorF2Yellow", "ColorF3Blue"]
+}
