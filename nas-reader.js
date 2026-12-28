@@ -1,4 +1,4 @@
-/* Netflix Browse reader 1.0.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
+/* Netflix Browse reader 1.1.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
    It reads your own rows and searches, keeps the lists on disk, and hands them to the Fire Stick. It never plays
    anything, never sees your password, and only opens a page when something is due. */
 'use strict';
@@ -10,8 +10,8 @@ const SECTIONS = ['/browse', '/latest', '/browse/genre/83', '/browse/genre/34399
 fs.mkdirSync(DATA, { recursive: true });
 const FILE = DATA + '/rows.json';
 let saved = {}, need = '', profile = process.env.PROFILE || '', trouble = '', now = '';
-try { const j = JSON.parse(fs.readFileSync(FILE, 'utf8')); saved = j.saved || {}; profile = profile || j.profile || ''; } catch (e) {}
-function keep() { fs.writeFileSync(FILE + '.part', JSON.stringify({ saved, profile })); fs.renameSync(FILE + '.part', FILE); }
+try { const j = JSON.parse(fs.readFileSync(FILE, 'utf8')); saved = j.saved || {}; profile = profile || j.profile || ''; if (j.how !== 2) for (const p in saved) saved[p].full = 0; } catch (e) {}
+function keep() { fs.writeFileSync(FILE + '.part', JSON.stringify({ how: 2, saved, profile })); fs.renameSync(FILE + '.part', FILE); }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const log = t => console.log(new Date().toISOString().slice(0, 19).replace('T', ' '), t);
 
@@ -78,38 +78,49 @@ function inPage(cfg) {
   document.querySelectorAll('video').forEach(v => v.pause());
   if (cfg.path === '/search') { const n = S.order[0].items.length; S.same = n === S.seen ? S.same + 1 : 0; S.seen = n; return out(S.same > 2 ? 'done' : 'work'); }
   if (!cfg.full) return out(age > 4500 && (S.order.length > 4 || age > 12000) ? 'done' : 'work');
-  // Page along the rows, several at once
-  let busy = 0;
+  const e = document.scrollingElement, now = Date.now();
+  // First down the page, until nothing more has come for a good while. Netflix only notices movement, so at the end
+  // go up a little and back.
+  if (!S.low) {
+    if (e.scrollHeight !== S.tall || S.order.length !== S.rows) { S.tall = e.scrollHeight; S.rows = S.order.length; S.grew = now; }
+    if (now - S.grew > (cfg.path === '/browse' && S.order.length < 30 ? 40000 : 15000)) S.low = 1;
+    else if (now - S.scrolled > 1500) {
+      S.scrolled = now;
+      if (scrollY + innerHeight >= S.tall - 40) { scrollTo(0, Math.max(0, S.tall - innerHeight * 2.5)); setTimeout(() => scrollTo(0, e.scrollHeight), 150); } else scrollTo(0, S.tall);
+    }
+    return out('down');
+  }
+  // Then along the rows from the top, four at a time. A row is finished when it is long enough, or when plenty of
+  // presses over plenty of time have brought nothing new. A slow computer needs both.
+  let busy = 0, first = null;
   for (const r of S.order) {
-    if (busy >= 12) break;
-    if (!r.next || r.dry > 5 || r.items.length >= cfg.most || !document.contains(r.el)) continue;
-    if (r.items.length > r.had) r.dry = 0;
-    if (Date.now() - r.last < 900 + r.dry * 500) { busy++; continue; }
-    const b = r.el.querySelector(r.next); if (!b) { r.dry = 9; continue; }
-    if (r.had === r.items.length) r.dry++;
-    r.had = r.items.length; r.last = Date.now(); busy++; b.click();
+    if (busy >= 4) break;
+    if (!r.next || r.over || r.items.length >= cfg.most) continue;
+    if (!r.began) { r.began = r.grew = now; r.had = r.items.length; }
+    if (r.items.length > r.had) { r.had = r.items.length; r.grew = now; r.dry = 0; }
+    if (r.dry > 7 && now - r.grew > 15000) { r.over = 1; continue; }
+    busy++; first = first || r;
+    if (now - r.last < 900 + Math.min(r.dry, 4) * 500) continue;
+    r.last = now; r.dry++;
+    const b = document.contains(r.el) && r.el.querySelector(r.next); if (b) b.click();
   }
-  // and down the page. Netflix only notices movement, so at the end go up a little and back.
-  if (Date.now() - S.scrolled > 1500) {
-    S.scrolled = Date.now();
-    const e = document.scrollingElement; if (e.scrollHeight !== S.tall) { S.tall = e.scrollHeight; S.still = 0; } else S.still++;
-    if (scrollY + innerHeight >= S.tall - 40) { scrollTo(0, Math.max(0, S.tall - innerHeight * 2.5)); setTimeout(() => scrollTo(0, e.scrollHeight), 150); } else scrollTo(0, S.tall);
-  }
-  S.idle = busy ? 0 : S.idle + 1;
-  return out((S.still > 6 && S.idle > 3) || age > 600000 ? 'done' : 'work');
+  if (first && S.at !== first.title && document.contains(first.el)) { S.at = first.title; first.el.scrollIntoView({ block: 'start' }); }
+  return out(!busy || age > 2400000 ? 'done' : 'work');
 }
 const GET = 'JSON.stringify((window.__reader||{order:[]}).order.map(r=>[r.title,r.items]))';
 const rank = t => /^continue watching/i.test(t) ? 0 : /^watch it again/i.test(t) ? 1 : 2;
 
-async function read(path, full, q) {
+async function read(path, full, q, part) {
   const cfg = { path, full, q, profile, most: MOST };
   return tab(SITE + path + (q ? '?q=' + encodeURIComponent(q) : ''), async run => {
     const code = '(' + inPage.toString() + ')(' + JSON.stringify(cfg) + ')';
-    for (const t0 = Date.now(); Date.now() - t0 < 660000;) {
+    let kept = Date.now();
+    for (const t0 = Date.now(); Date.now() - t0 < 2520000;) {
       await wait(q ? 400 : 700);
       const s = await run(code).catch(e => { if (/closed/.test(e.message)) throw e; return null; });
       if (!s) continue;                                    // between pages
       if (s.state === 'signin' || s.state === 'profile') { need = s.state; throw new Error(s.state === 'signin' ? 'not signed in' : 'does not know which profile'); }
+      if (part && Date.now() - kept > 45000) { kept = Date.now(); part(JSON.parse(await run(GET) || '[]')); }   // the stick can use what there is so far
       if (s.state === 'done' || s.state === 'nothing') { need = ''; return JSON.parse(await run(GET) || '[]'); }
     }
     throw new Error('took too long');
@@ -124,32 +135,39 @@ function ask(path, full) {
   if (now === path + full) return;
   queue.push({ path, full }); work();
 }
+// Puts what was read together with what was known
+function store(path, got, full) {
+  const old = saved[path], size = l => l.reduce((a, r) => a + r[1].length, 0);
+  const whole = full && !(old && size(got) < size(old.rows) * 0.6);          // a poor reading must not replace a good one
+  if (got.length) {
+    const cw = l => (l.find(r => /^continue watching for/i.test(r[0])) || [''])[0], names = new Set(got.map(r => r[0]));
+    const mine = cw(got).replace(/^continue watching for\s*/i, ''); if (mine) profile = mine;
+    const same = old && (!cw(old.rows) || !cw(got) || cw(old.rows) === cw(got));
+    if (same) for (const r of got) { // a short read keeps the titles a full one found
+      if (rank(r[0]) === 0 || whole) continue;
+      const was = old.rows.find(o => o[0] === r[0]), has = new Set(r[1].map(i => i[0]));
+      if (was) r[1].push(...was[1].filter(i => !has.has(i[0])));
+    }
+    let rows = got.concat(same && !whole ? old.rows.filter(r => !names.has(r[0]) && rank(r[0]) !== 0) : []);
+    rows = rows.map((r, i) => [rank(r[0]), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => [x[2][0], x[2][1].slice(0, MOST)]);
+    saved[path] = { rows, top: Date.now(), full: full ? Date.now() : old ? old.full : 0, when: Date.now() };
+    keep();
+  }
+}
 async function work() {
   if (working) return; working = true;
   while (queue.length) {
     const { path, full } = queue.shift(), t0 = Date.now(); now = path + full; tried[path] = t0;
     try {
-      const got = await read(path, full), old = saved[path];
-      if (got.length) {
-        const cw = l => (l.find(r => /^continue watching for/i.test(r[0])) || [''])[0], names = new Set(got.map(r => r[0]));
-        const mine = cw(got).replace(/^continue watching for\s*/i, ''); if (mine) profile = mine;
-        const same = old && (!cw(old.rows) || !cw(got) || cw(old.rows) === cw(got));
-        if (same) for (const r of got) { // a short read keeps the titles a full one found
-          if (rank(r[0]) === 0 || full) continue;
-          const was = old.rows.find(o => o[0] === r[0]), has = new Set(r[1].map(i => i[0]));
-          if (was) r[1].push(...was[1].filter(i => !has.has(i[0])));
-        }
-        let rows = got.concat(same && !full ? old.rows.filter(r => !names.has(r[0]) && rank(r[0]) !== 0) : []);
-        rows = rows.map((r, i) => [rank(r[0]), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => [x[2][0], x[2][1].slice(0, MOST)]);
-        saved[path] = { rows, top: Date.now(), full: full ? Date.now() : old ? old.full : 0, when: Date.now() };
-        keep();
-      }
+      const got = await read(path, full, '', full && (rows => store(path, rows, false)));
+      store(path, got, full);
       trouble = ''; lost = 0;
       log(`read ${path}${full ? ' in full' : ''}: ${got.length} rows, ${got.reduce((a, r) => a + r[1].length, 0)} titles, ${Math.round((Date.now() - t0) / 1000)} s`);
     } catch (e) {
       trouble = e.message; log(`could not read ${path}: ${e.message}`);
       if (need) lost = 0; else if (/fetch failed/.test(e.message) && ++lost > 4) { log('The browser has gone. Restarting to find it again.'); process.exit(1); } // Docker starts this again, joined to the browser's new network
-      if (need) queue.length = 0; }
+      if (need) queue.length = 0;
+    }
     now = ''; await wait(1500);
     if (!queue.length && !need) for (const p of SECTIONS) if (saved[p] && !saved[p].full && !trouble) { queue.push({ path: p, full: true }); break; }
   }
@@ -160,7 +178,7 @@ function due() {
   due.at = Date.now();
   if (need) return ask('/browse', false);
   for (const p of SECTIONS) if (!saved[p] && (Date.now() - (tried[p] || 0) > 30 * MIN || lost)) ask(p, false);                  // a quick look first, so there is something to show
-  for (const p of SECTIONS) if (saved[p] && Date.now() - saved[p].full > FULL * MIN && Date.now() - (tried[p] || 0) > 5 * MIN) ask(p, true);
+  for (const p of SECTIONS) if (saved[p] && Date.now() - saved[p].full > FULL * MIN && (Date.now() - (tried[p] || 0) > 5 * MIN || lost)) ask(p, true);
 }
 setInterval(due, MIN); setTimeout(due, 4000);
 
@@ -170,7 +188,7 @@ http.createServer(async (req, res) => {
   const send = (code, o) => { const b = JSON.stringify(o); res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(b); };
   try {
     const u = req.url.split('?')[0];
-    if (u === '/status') return send(200, { ok: true, need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
+    if (u === '/status') return send(200, { ok: true, version: '1.1.0', need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
     if (u === '/played') { setTimeout(() => ask('/browse', false), 5000); return send(200, {}); }
     let m = u.match(/^\/rows\/([a-z0-9_-]{2,60})$/);
     if (m) {
@@ -191,4 +209,4 @@ http.createServer(async (req, res) => {
     }
     send(404, {});
   } catch (e) { trouble = e.message; send(need ? 409 : 503, { need, trouble: e.message }); }
-}).listen(PORT, () => log('Reader ready'));
+}).listen(PORT, () => log('Reader 1.1.0 ready'));
