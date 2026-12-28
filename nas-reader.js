@@ -1,4 +1,4 @@
-/* Netflix Browse reader 1.3.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
+/* Netflix Browse reader 1.4.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
    It reads your own rows and searches, keeps the lists on disk, and hands them to the Fire Stick. It never plays
    anything, never sees your password, and only opens a page when something is due. */
 'use strict';
@@ -16,10 +16,12 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 const log = t => console.log(new Date().toISOString().slice(0, 19).replace('T', ' '), t);
 
 // ---- One browser tab, opened for a job and closed after it ----
+const mine = new Set();                                  // the tabs this has open just now
 async function tab(url, work) {
-  const r = await fetch(CHROME + '/json/new?about:blank', { method: 'PUT', signal: AbortSignal.timeout(25000) });
+  const r = await fetch(CHROME + '/json/new?about:blank', { method: 'PUT', signal: AbortSignal.timeout(40000) });
   if (!r.ok) throw new Error('browser said ' + r.status);
-  const t = await r.json(), ws = new WebSocket(t.webSocketDebuggerUrl), open = new Map();
+  const t = await r.json(); mine.add(t.id);
+  const ws = new WebSocket(t.webSocketDebuggerUrl), open = new Map();
   let n = 0;
   await new Promise((y, x) => { ws.onopen = y; ws.onerror = () => x(new Error('could not reach the tab')); });
   ws.onmessage = e => { const m = JSON.parse(e.data), p = open.get(m.id); if (p) { open.delete(m.id); m.error ? p[1](new Error(m.error.message)) : p[0](m.result); } };
@@ -38,9 +40,35 @@ async function tab(url, work) {
     return await work(run, send);
   } finally {
     ws.close();
-    await fetch(CHROME + '/json/close/' + t.id, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    await shut(t.id); setTimeout(() => mine.delete(t.id), 20000).unref();   // it can linger in the list for a moment
   }
 }
+const shut = id => fetch(CHROME + '/json/close/' + id, { signal: AbortSignal.timeout(10000) }).catch(() => {});
+/** Closes pages left open by an earlier run. One page of the window's own stays: blank while all is well, and at
+    Netflix when you need to sign in or choose a profile. */
+let asked = false, keeper = '', sweeping = false;
+async function sweep() {
+  if (sweeping) return; sweeping = true;
+  try {
+    const all = (await (await fetch(CHROME + '/json/list', { signal: AbortSignal.timeout(20000) })).json()).filter(t => t.type === 'page' && !mine.has(t.id));
+    if (!all.length) return;
+    const keep = all.find(t => t.id === keeper) || all[all.length - 1];      // the list is newest first: the oldest is the window's own
+    keeper = keep.id;                                                        // never closed, as closing the last page would close the browser
+    let n = 0;
+    for (const t of all) if (t !== keep) { await shut(t.id); n++; }
+    if (n) log(`closed ${n} old page${n > 1 ? 's' : ''}`);
+    const to = need && !asked ? SITE + '/browse' : !need && sure && keep && keep.url !== 'about:blank' ? 'about:blank' : '';
+    if (!need) asked = false;
+    if (!to || !keep) return;
+    if (need) asked = true;
+    const ws = new WebSocket(keep.webSocketDebuggerUrl);
+    await new Promise((y, x) => { ws.onopen = y; ws.onerror = x; setTimeout(x, 8000); });
+    ws.send(JSON.stringify({ id: 1, method: 'Page.navigate', params: { url: to } })); await wait(500);
+    if (need) { ws.send(JSON.stringify({ id: 2, method: 'Page.bringToFront' })); await wait(300); }
+    ws.close();
+  } catch (e) {} finally { sweeping = false; }
+}
+let sure = false;                                        // Netflix has shown us your rows since we started
 
 // ---- This function runs inside Netflix's page, once per step ----
 function inPage(cfg) {
@@ -117,7 +145,7 @@ async function read(path, full, q, part) {
     let kept = Date.now();
     for (const t0 = Date.now(); Date.now() - t0 < 2520000;) {
       await wait(q ? 400 : 700);
-      if (!q && Date.now() < hush) { while (Date.now() < hush) await wait(300); await send('Page.bringToFront').catch(() => {}); }
+      if (!q && quiet()) { while (quiet()) await wait(300); await send('Page.bringToFront').catch(() => {}); }
       const s = await run(code).catch(e => { if (/closed/.test(e.message)) throw e; return null; });
       if (!s) continue;                                    // between pages
       if (s.state === 'signin' || s.state === 'profile') { need = s.state; throw new Error(s.state === 'signin' ? 'not signed in' : 'does not know which profile'); }
@@ -129,8 +157,9 @@ async function read(path, full, q, part) {
 }
 
 // ---- Jobs, one at a time ----
+const quiet = () => seeking > 0 || Date.now() < hush;
 const queue = [], tried = {};
-let working = false, lost = 0, hush = 0;      // until then someone is searching, so long reads stand still
+let working = false, lost = 0, hush = 0, seeking = 0;      // until then someone is searching, so long reads stand still
 function ask(path, full) {
   const j = queue.find(x => x.path === path); if (j) { j.full = j.full || full; return; }
   if (now === path + full) return;
@@ -162,12 +191,12 @@ async function work() {
     try {
       const got = await read(path, full, '', full && (rows => store(path, rows, false)));
       store(path, got, full);
-      trouble = ''; lost = 0;
+      trouble = ''; lost = 0; if (got.length && !sure) { sure = true; sweep(); }
       log(`read ${path}${full ? ' in full' : ''}: ${got.length} rows, ${got.reduce((a, r) => a + r[1].length, 0)} titles, ${Math.round((Date.now() - t0) / 1000)} s`);
     } catch (e) {
       trouble = e.message; log(`could not read ${path}: ${e.message}`);
       if (need) lost = 0; else if (/fetch failed/.test(e.message) && ++lost > 4) { log('The browser has gone. Restarting to find it again.'); process.exit(1); } // Docker starts this again, joined to the browser's new network
-      if (need) queue.length = 0;
+      if (need) { queue.length = 0; sweep(); }
     }
     now = ''; await wait(1500);
     if (!queue.length && !need) for (const p of SECTIONS) if (saved[p] && !saved[p].full && !trouble) { queue.push({ path: p, full: true }); break; }
@@ -181,14 +210,15 @@ function due() {
   for (const p of SECTIONS) if (!saved[p] && (Date.now() - (tried[p] || 0) > 30 * MIN || lost)) ask(p, false);                  // a quick look first, so there is something to show
   for (const p of SECTIONS) if (saved[p] && Date.now() - saved[p].full > FULL * MIN && (Date.now() - (tried[p] || 0) > 5 * MIN || lost)) ask(p, true);
 }
-setInterval(due, MIN); setTimeout(due, 4000);
+setInterval(due, MIN); setInterval(sweep, 10 * MIN);
+setTimeout(async () => { await sweep(); await openFinder().catch(() => {}); due(); }, 3000);   // the search page first, while the browser is quiet
 
 // ---- Searching as you type ----
 // Netflix's search page stays open while you are searching, and each new word is typed into its own search box.
 let finder = null, chain = Promise.resolve();
 function openFinder() {
   if (finder) return finder.ready;
-  const f = finder = { used: Date.now() };
+  const f = finder = { born: Date.now() };
   f.ready = new Promise((yes, no) => {
     f.life = tab(SITE + '/search?q=a', async (run, send) => {
       const cfg = JSON.stringify({ path: '/search', q: 'a', profile, most: MOST });
@@ -199,8 +229,9 @@ function openFinder() {
         if (s && s.rows && await run('!!(' + BOX + ')')) break;
         if (Date.now() - t0 > 30000) throw new Error('search did not open');
       }
-      yes({ run, send });
-      while (Date.now() - f.used < 90000 && !f.bad) await wait(1000);
+      f.ok = true; yes({ run, send });
+      log('search is ready'); sure = true; sweep();
+      while (Date.now() - f.born < 8 * 60 * MIN && !f.bad) await wait(1000);   // it stays open, so that a search never has to wait for it
     }).catch(e => { trouble = e.message; no(e); }).finally(() => { if (finder === f) finder = null; });
   });
   f.ready.catch(() => {});
@@ -214,7 +245,7 @@ const SEEN = `(() => { const items = [], ids = {};
   const box = ${BOX};
   return { here: /^\\/search/.test(location.pathname) && !!box, q: box && box.value, items: items.slice(0, 60), more: [...document.querySelectorAll('[data-uia="search-suggestion-item"]')].map(b => b.textContent.trim()).filter(Boolean).slice(0, 12) }; })()`;
 async function typed(q) {
-  const { run, send } = await openFinder(), f = finder; if (f) f.used = Date.now();
+  const { run, send } = await openFinder(), f = finder;
   try {
     await send('Page.bringToFront').catch(() => {});
     const sign = s => JSON.stringify([s.items, s.more]), was = await run(SEEN);
@@ -240,7 +271,7 @@ http.createServer(async (req, res) => {
   const send = (code, o) => { const b = JSON.stringify(o); res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(b); };
   try {
     const u = req.url.split('?')[0];
-    if (u === '/status') return send(200, { ok: true, version: '1.3.0', need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
+    if (u === '/status') return send(200, { ok: true, version: '1.4.0', need, trouble, reading: quiet() && now ? now + ' (waiting for a search)' : now, search: finder && finder.ok ? 'ready' : 'not open', profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
     if (u === '/played') { setTimeout(() => ask('/browse', false), 5000); return send(200, {}); }
     let m = u.match(/^\/rows\/([a-z0-9_-]{2,60})$/);
     if (m) {
@@ -255,15 +286,15 @@ http.createServer(async (req, res) => {
       const q = decodeURIComponent(m[1]).trim().replace(/\s+/g, ' ').slice(0, 60), k = q.toLowerCase(), had = finds.get(k);
       if (!q) return send(400, {});
       if (need) return send(409, { need });
-      hush = Date.now() + 5000;
+      hush = Date.now() + 6000;
       if (had && Date.now() - had.when < 60 * MIN) return send(200, had);
       const job = chain.then(() => typed(q)).catch(() => read('/search', false, q).then(rows => ({ items: rows.length ? rows[0][1] : [], more: [] })));
-      chain = job.catch(() => {});
+      chain = job.catch(() => {}); seeking++; job.catch(() => {}).then(() => { seeking--; hush = Date.now() + 6000; });
       const got = await job, out = { when: Date.now(), rows: got.items.length ? [['Results for \u201c' + q + '\u201d', got.items]] : [], more: got.more };
       if (got.items.length) finds.set(k, out); if (finds.size > 200) finds.delete(finds.keys().next().value);
       return send(200, out);
     }
-    if (u === '/finder') { hush = Date.now() + 5000; if (!need) openFinder(); return send(200, {}); }                      // you have opened the search screen
+    if (u === '/finder') { hush = Date.now() + 8000; if (!need) openFinder(); return send(200, {}); }                      // you have opened the search screen
     send(404, {});
   } catch (e) { trouble = e.message; send(need ? 409 : 503, { need, trouble: e.message }); }
-}).listen(PORT, () => log('Reader 1.3.0 ready'));
+}).listen(PORT, () => log('Reader 1.4.0 ready'));
