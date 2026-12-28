@@ -1,4 +1,4 @@
-/* Netflix Browse reader 1.1.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
+/* Netflix Browse reader 1.2.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
    It reads your own rows and searches, keeps the lists on disk, and hands them to the Fire Stick. It never plays
    anything, never sees your password, and only opens a page when something is due. */
 'use strict';
@@ -17,7 +17,7 @@ const log = t => console.log(new Date().toISOString().slice(0, 19).replace('T', 
 
 // ---- One browser tab, opened for a job and closed after it ----
 async function tab(url, work) {
-  const r = await fetch(CHROME + '/json/new?about:blank', { method: 'PUT', signal: AbortSignal.timeout(8000) });
+  const r = await fetch(CHROME + '/json/new?about:blank', { method: 'PUT', signal: AbortSignal.timeout(25000) });
   if (!r.ok) throw new Error('browser said ' + r.status);
   const t = await r.json(), ws = new WebSocket(t.webSocketDebuggerUrl), open = new Map();
   let n = 0;
@@ -117,6 +117,7 @@ async function read(path, full, q, part) {
     let kept = Date.now();
     for (const t0 = Date.now(); Date.now() - t0 < 2520000;) {
       await wait(q ? 400 : 700);
+      while (!q && seeking > 0) await wait(300);
       const s = await run(code).catch(e => { if (/closed/.test(e.message)) throw e; return null; });
       if (!s) continue;                                    // between pages
       if (s.state === 'signin' || s.state === 'profile') { need = s.state; throw new Error(s.state === 'signin' ? 'not signed in' : 'does not know which profile'); }
@@ -129,7 +130,7 @@ async function read(path, full, q, part) {
 
 // ---- Jobs, one at a time ----
 const queue = [], tried = {};
-let working = false, lost = 0;
+let working = false, lost = 0, seeking = 0;   // seeking: someone is waiting for a search, so long reads stand still
 function ask(path, full) {
   const j = queue.find(x => x.path === path); if (j) { j.full = j.full || full; return; }
   if (now === path + full) return;
@@ -188,7 +189,7 @@ http.createServer(async (req, res) => {
   const send = (code, o) => { const b = JSON.stringify(o); res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(b); };
   try {
     const u = req.url.split('?')[0];
-    if (u === '/status') return send(200, { ok: true, version: '1.1.0', need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
+    if (u === '/status') return send(200, { ok: true, version: '1.2.0', need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
     if (u === '/played') { setTimeout(() => ask('/browse', false), 5000); return send(200, {}); }
     let m = u.match(/^\/rows\/([a-z0-9_-]{2,60})$/);
     if (m) {
@@ -204,9 +205,9 @@ http.createServer(async (req, res) => {
       if (!q) return send(400, {});
       if (need) return send(409, { need });
       if (had && Date.now() - had.when < 60 * MIN) return send(200, { rows: await had.rows });
-      const rows = read('/search', false, q); finds.set(k, { when: Date.now(), rows }); if (finds.size > 60) finds.delete(finds.keys().next().value);
+      seeking++; const rows = read('/search', false, q).finally(() => { seeking--; }); finds.set(k, { when: Date.now(), rows }); if (finds.size > 60) finds.delete(finds.keys().next().value);
       try { return send(200, { rows: await rows }); } catch (e) { finds.delete(k); throw e; }
     }
     send(404, {});
   } catch (e) { trouble = e.message; send(need ? 409 : 503, { need, trouble: e.message }); }
-}).listen(PORT, () => log('Reader 1.1.0 ready'));
+}).listen(PORT, () => log('Reader 1.2.0 ready'));
