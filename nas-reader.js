@@ -1,4 +1,4 @@
-/* Netflix Browse reader 1.2.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
+/* Netflix Browse reader 1.3.0. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
    It reads your own rows and searches, keeps the lists on disk, and hands them to the Fire Stick. It never plays
    anything, never sees your password, and only opens a page when something is due. */
 'use strict';
@@ -35,7 +35,7 @@ async function tab(url, work) {
     await send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
     await send('Page.navigate', { url });
-    return await work(run);
+    return await work(run, send);
   } finally {
     ws.close();
     await fetch(CHROME + '/json/close/' + t.id, { signal: AbortSignal.timeout(5000) }).catch(() => {});
@@ -112,12 +112,12 @@ const rank = t => /^continue watching/i.test(t) ? 0 : /^watch it again/i.test(t)
 
 async function read(path, full, q, part) {
   const cfg = { path, full, q, profile, most: MOST };
-  return tab(SITE + path + (q ? '?q=' + encodeURIComponent(q) : ''), async run => {
+  return tab(SITE + path + (q ? '?q=' + encodeURIComponent(q) : ''), async (run, send) => {
     const code = '(' + inPage.toString() + ')(' + JSON.stringify(cfg) + ')';
     let kept = Date.now();
     for (const t0 = Date.now(); Date.now() - t0 < 2520000;) {
       await wait(q ? 400 : 700);
-      while (!q && seeking > 0) await wait(300);
+      if (!q && Date.now() < hush) { while (Date.now() < hush) await wait(300); await send('Page.bringToFront').catch(() => {}); }
       const s = await run(code).catch(e => { if (/closed/.test(e.message)) throw e; return null; });
       if (!s) continue;                                    // between pages
       if (s.state === 'signin' || s.state === 'profile') { need = s.state; throw new Error(s.state === 'signin' ? 'not signed in' : 'does not know which profile'); }
@@ -130,7 +130,7 @@ async function read(path, full, q, part) {
 
 // ---- Jobs, one at a time ----
 const queue = [], tried = {};
-let working = false, lost = 0, seeking = 0;   // seeking: someone is waiting for a search, so long reads stand still
+let working = false, lost = 0, hush = 0;      // until then someone is searching, so long reads stand still
 function ask(path, full) {
   const j = queue.find(x => x.path === path); if (j) { j.full = j.full || full; return; }
   if (now === path + full) return;
@@ -183,13 +183,64 @@ function due() {
 }
 setInterval(due, MIN); setTimeout(due, 4000);
 
+// ---- Searching as you type ----
+// Netflix's search page stays open while you are searching, and each new word is typed into its own search box.
+let finder = null, chain = Promise.resolve();
+function openFinder() {
+  if (finder) return finder.ready;
+  const f = finder = { used: Date.now() };
+  f.ready = new Promise((yes, no) => {
+    f.life = tab(SITE + '/search?q=a', async (run, send) => {
+      const cfg = JSON.stringify({ path: '/search', q: 'a', profile, most: MOST });
+      for (const t0 = Date.now();;) {
+        await wait(250);
+        const s = await run('(' + inPage.toString() + ')(' + cfg + ')').catch(e => { if (/closed/.test(e.message)) throw e; return null; });
+        if (s && (s.state === 'signin' || s.state === 'profile')) { need = s.state; throw new Error('not signed in'); }
+        if (s && s.rows && await run('!!(' + BOX + ')')) break;
+        if (Date.now() - t0 > 30000) throw new Error('search did not open');
+      }
+      yes({ run, send });
+      while (Date.now() - f.used < 90000 && !f.bad) await wait(1000);
+    }).catch(e => { trouble = e.message; no(e); }).finally(() => { if (finder === f) finder = null; });
+  });
+  f.ready.catch(() => {});
+  return f.ready;
+}
+const BOX = `document.querySelector('input[data-uia="navigation+actions+search+input"],input[data-uia="search-box-input"],input[name="search"]')`;
+const SEEN = `(() => { const items = [], ids = {};
+  document.querySelectorAll('a[data-uia="standard-card"],a[data-uia="progress-card"],a[data-uia="ranked-card"]').forEach(a => {
+    const m = (a.getAttribute('href') || '').match(/(?:\\/watch\\/|\\/title\\/|[?&]jbv=)(\\d+)/), img = a.querySelector('img'), name = (a.getAttribute('aria-label') || (img && img.alt) || '').trim();
+    if (m && name && !ids[m[1]]) { ids[m[1]] = 1; items.push([m[1], name]); } });
+  const box = ${BOX};
+  return { here: /^\\/search/.test(location.pathname) && !!box, q: box && box.value, items: items.slice(0, 60), more: [...document.querySelectorAll('[data-uia="search-suggestion-item"]')].map(b => b.textContent.trim()).filter(Boolean).slice(0, 12) }; })()`;
+async function typed(q) {
+  const { run, send } = await openFinder(), f = finder; if (f) f.used = Date.now();
+  try {
+    await send('Page.bringToFront').catch(() => {});
+    const sign = s => JSON.stringify([s.items, s.more]), was = await run(SEEN);
+    if (!was || !was.here) throw new Error('search page went away');
+    if (was.q !== q) await run(`(() => { const i = ${BOX}; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, ${JSON.stringify(q)}); i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    let last = '', s = was;
+    for (const t0 = Date.now(); Date.now() - t0 < 6000;) {
+      await wait(120);
+      s = await run(SEEN); if (!s || !s.here) throw new Error('search page went away');
+      const now = sign(s), fresh = was.q === q || now !== sign(was);
+      if (fresh && now === last && (s.items.length || Date.now() - t0 > 2500)) break;   // changed, and settled
+      if (!fresh && Date.now() - t0 > 2500) break;                                      // the same titles fit both
+      last = now;
+    }
+    need = ''; trouble = '';
+    return s;
+  } catch (e) { if (f) f.bad = true; if (finder === f) finder = null; throw e; }
+}
+
 // ---- What the Fire Stick asks for ----
 const finds = new Map();
 http.createServer(async (req, res) => {
   const send = (code, o) => { const b = JSON.stringify(o); res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(b); };
   try {
     const u = req.url.split('?')[0];
-    if (u === '/status') return send(200, { ok: true, version: '1.2.0', need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
+    if (u === '/status') return send(200, { ok: true, version: '1.3.0', need, trouble, reading: now, profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
     if (u === '/played') { setTimeout(() => ask('/browse', false), 5000); return send(200, {}); }
     let m = u.match(/^\/rows\/([a-z0-9_-]{2,60})$/);
     if (m) {
@@ -201,13 +252,18 @@ http.createServer(async (req, res) => {
     }
     m = u.match(/^\/search\/(.{1,200})$/);
     if (m) {
-      const q = decodeURIComponent(m[1]).trim().slice(0, 60), k = q.toLowerCase(), had = finds.get(k);
+      const q = decodeURIComponent(m[1]).trim().replace(/\s+/g, ' ').slice(0, 60), k = q.toLowerCase(), had = finds.get(k);
       if (!q) return send(400, {});
       if (need) return send(409, { need });
-      if (had && Date.now() - had.when < 60 * MIN) return send(200, { rows: await had.rows });
-      seeking++; const rows = read('/search', false, q).finally(() => { seeking--; }); finds.set(k, { when: Date.now(), rows }); if (finds.size > 60) finds.delete(finds.keys().next().value);
-      try { return send(200, { rows: await rows }); } catch (e) { finds.delete(k); throw e; }
+      hush = Date.now() + 5000;
+      if (had && Date.now() - had.when < 60 * MIN) return send(200, had);
+      const job = chain.then(() => typed(q)).catch(() => read('/search', false, q).then(rows => ({ items: rows.length ? rows[0][1] : [], more: [] })));
+      chain = job.catch(() => {});
+      const got = await job, out = { when: Date.now(), rows: got.items.length ? [['Results for \u201c' + q + '\u201d', got.items]] : [], more: got.more };
+      if (got.items.length) finds.set(k, out); if (finds.size > 200) finds.delete(finds.keys().next().value);
+      return send(200, out);
     }
+    if (u === '/finder') { hush = Date.now() + 5000; if (!need) openFinder(); return send(200, {}); }                      // you have opened the search screen
     send(404, {});
   } catch (e) { trouble = e.message; send(need ? 409 : 503, { need, trouble: e.message }); }
-}).listen(PORT, () => log('Reader 1.2.0 ready'));
+}).listen(PORT, () => log('Reader 1.3.0 ready'));
