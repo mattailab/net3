@@ -1,4 +1,4 @@
-/* Netflix Browse reader 1.4.1. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
+/* Netflix Browse reader 1.4.2. Runs on the NAS beside a Chromium that you have signed in to Netflix yourself.
    It reads your own rows and searches, keeps the lists on disk, and hands them to the Fire Stick. It never plays
    anything, never sees your password, and only opens a page when something is due. */
 'use strict';
@@ -10,6 +10,7 @@ const TOP = +process.env.TOP_MINUTES || 30, FULL = (+process.env.FULL_HOURS || 1
 const NIGHT = (process.env.NIGHT || '3-6').split('-').map(Number), LIMIT = (+process.env.FULL_MINUTES || 20) * MIN, HEAP = (+process.env.HEAP_MB || 700) * 1048576;
 const hour = () => +new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hourCycle: 'h23', timeZone: process.env.TZ || 'Europe/London' }).format(new Date());
 const night = () => { const h = hour(), [a, b] = NIGHT; return a <= b ? h >= a && h < b : h >= a || h < b; };
+const GONE = (+process.env.GONE_DAYS || 3) * 1440 * MIN;   // rows Netflix has not shown for this long are cleared out
 const SECTIONS = ['/browse', '/latest', '/browse/genre/83', '/browse/genre/34399', '/browse/my-list'];
 fs.mkdirSync(DATA, { recursive: true });
 const FILE = DATA + '/rows.json';
@@ -185,9 +186,20 @@ function store(path, got, full) {
       const was = old.rows.find(o => o[0] === r[0]), has = new Set(r[1].map(i => i[0]));
       if (was) r[1].push(...was[1].filter(i => !has.has(i[0])));
     }
-    let rows = got.concat(same && !whole ? old.rows.filter(r => !names.has(r[0]) && rank(r[0]) !== 0) : []);
+    // Rows Netflix has stopped showing stay for a while. They go after GONE_DAYS, and only once three full reads have
+    // missed them, so that a bad night or a NAS that was off clears nothing. A read that found very little does not count.
+    const at = Date.now(), seen = {}, missed = {}, fair = full && old && got.length >= Math.min(20, old.rows.length / 2);
+    for (const r of got) { seen[r[0]] = at; missed[r[0]] = 0; }
+    const stay = !same ? [] : old.rows.filter(r => {
+      const t = r[0]; if (names.has(t) || rank(t) === 0) return false;
+      seen[t] = (old.seen && old.seen[t]) || at; missed[t] = ((old.missed && old.missed[t]) || 0) + (fair ? 1 : 0);
+      return !(missed[t] >= 3 && at - seen[t] > GONE);
+    });
+    if (same) { const n = old.rows.filter(r => !names.has(r[0]) && rank(r[0]) !== 0).length - stay.length; if (n) log(`cleared ${n} old row${n > 1 ? 's' : ''} from ${path}`); }
+    let rows = got.concat(stay);
     rows = rows.map((r, i) => [rank(r[0]), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => [x[2][0], x[2][1].slice(0, MOST)]);
-    saved[path] = { rows, top: Date.now(), full: full ? Date.now() : old ? old.full : 0, when: Date.now() };
+    saved[path] = { rows, top: Date.now(), full: full ? Date.now() : old ? old.full : 0, when: Date.now(), seen: {}, missed: {} };
+    for (const x of rows) { saved[path].seen[x[0]] = seen[x[0]]; saved[path].missed[x[0]] = missed[x[0]]; }
     keep();
   }
 }
@@ -278,7 +290,7 @@ http.createServer(async (req, res) => {
   const send = (code, o) => { const b = JSON.stringify(o); res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(b); };
   try {
     const u = req.url.split('?')[0];
-    if (u === '/status') return send(200, { ok: true, version: '1.4.1', need, trouble, reading: quiet() && now ? now + ' (waiting for a search)' : now, search: finder && finder.ok ? 'ready' : 'not open', profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
+    if (u === '/status') return send(200, { ok: true, version: '1.4.2', need, trouble, reading: quiet() && now ? now + ' (waiting for a search)' : now, search: finder && finder.ok ? 'ready' : 'not open', profile, sections: Object.fromEntries(Object.entries(saved).map(([p, s]) => [p, { rows: s.rows.length, titles: s.rows.reduce((a, r) => a + r[1].length, 0), full: new Date(s.full).toISOString(), top: new Date(s.top).toISOString() }])) });
     if (u === '/played') { setTimeout(() => ask('/browse', false), 5000); return send(200, {}); }
     let m = u.match(/^\/rows\/([a-z0-9_-]{2,60})$/);
     if (m) {
@@ -304,4 +316,4 @@ http.createServer(async (req, res) => {
     if (u === '/finder') { hush = Date.now() + 8000; if (!need) openFinder(); return send(200, {}); }                      // you have opened the search screen
     send(404, {});
   } catch (e) { trouble = e.message; send(need ? 409 : 503, { need, trouble: e.message }); }
-}).listen(PORT, () => log('Reader 1.4.1 ready'));
+}).listen(PORT, () => log('Reader 1.4.2 ready'));
